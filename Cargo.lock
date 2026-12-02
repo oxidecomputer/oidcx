@@ -3746,8 +3746,8 @@ dependencies = [
 
 [[package]]
 name = "v-api-param"
-version = "0.4.5"
-source = "git+https://github.com/oxidecomputer/v-api?tag=v0.4.5#c259b0fd784d0d63ef60ff629902d1dcdd04a295"
+version = "0.7.0"
+source = "git+https://github.com/oxidecomputer/v-api?tag=v0.7.0#8ea1a3c766a610ace87f4526c8ab34132ff73afe"
 dependencies = [
  "secrecy",
  "serde",

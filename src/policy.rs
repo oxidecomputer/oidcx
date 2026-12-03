@@ -493,6 +493,7 @@ mod tests {
             providers: vec![],
             oxide: None,
             github: None,
+            telemetry_server: None,
             params_base_path: None,
         };
         let github_tokens = crate::token::github::GitHubTokens::new(&settings)

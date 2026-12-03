@@ -2,10 +2,12 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
+use secrecy::ExposeSecret;
 use std::net::{SocketAddr, SocketAddrV4};
 use tap::TapFallible;
-use tracing_appender::non_blocking::NonBlocking;
-use tracing_subscriber::EnvFilter;
+use tracing_appender::non_blocking::{NonBlocking, WorkerGuard};
+use tracing_subscriber::{EnvFilter, layer::SubscriberExt, util::SubscriberInitExt};
+use v_api_telemetry::opentelemetry::VApiOpenTelemetryLayers;
 
 use crate::{
     context::Context,
@@ -31,20 +33,19 @@ async fn main() -> Result<(), anyhow::Error> {
     let config_path = args.next();
     let settings = Settings::new(config_path.map(|path| vec![path]))?;
 
-    let (writer, _guard) = if let Some(log_directory) = &settings.log_directory {
-        let file_appender = tracing_appender::rolling::daily(log_directory, "oidcx.log");
-        tracing_appender::non_blocking(file_appender)
-    } else {
-        NonBlocking::new(std::io::stdout())
-    };
-
-    let _subscriber = tracing_subscriber::fmt()
-        .with_file(false)
-        .with_line_number(false)
-        .with_env_filter(EnvFilter::from_default_env())
-        .with_writer(writer)
-        .json()
-        .init();
+    let telemetry_server = settings
+        .telemetry_server
+        .as_ref()
+        .map(|server| {
+            server
+                .resolve(settings.params_base_path.as_deref())
+                .map(|server| server.expose_secret().to_string())
+        })
+        .transpose()?;
+    let _log_guard = register_logger(
+        settings.log_directory.as_deref(),
+        telemetry_server.as_deref(),
+    )?;
 
     let address = SocketAddr::V4(SocketAddrV4::new(
         "0.0.0.0".parse()?,
@@ -68,4 +69,43 @@ async fn main() -> Result<(), anyhow::Error> {
         .or_else(|err| anyhow::bail!(err))?;
 
     Ok(())
+}
+
+/// Installs the global logger.
+fn register_logger(
+    log_directory: Option<&str>,
+    telemetry_server: Option<&str>,
+) -> anyhow::Result<WorkerGuard> {
+    let (writer, guard) = if let Some(log_directory) = log_directory {
+        let file_appender = tracing_appender::rolling::daily(log_directory, "oidcx.log");
+        tracing_appender::non_blocking(file_appender)
+    } else {
+        NonBlocking::new(std::io::stdout())
+    };
+
+    let fmt_layer = tracing_subscriber::fmt::layer()
+        .with_file(false)
+        .with_line_number(false)
+        .with_writer(writer)
+        .json();
+
+    let (log_layer, trace_layer) = match telemetry_server {
+        Some(endpoint) => {
+            let telemetry = VApiOpenTelemetryLayers::new("oidcx", endpoint)
+                .with_version(env!("CARGO_PKG_VERSION"));
+            (Some(telemetry.log_layer()?), Some(telemetry.trace_layer()?))
+        }
+        None => (None, None),
+    };
+
+    tracing_subscriber::registry()
+        .with(EnvFilter::from_default_env())
+        .with(fmt_layer)
+        .with(log_layer)
+        .with(trace_layer)
+        .init();
+
+    tracing::info!("Initialized logger");
+
+    Ok(guard)
 }

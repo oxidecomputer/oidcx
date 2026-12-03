@@ -21,6 +21,8 @@ pub struct Settings {
     pub oxide: Option<SettingsOxide>,
     #[serde(default)]
     pub github: Option<SettingsGitHubApp>,
+    #[serde(default)]
+    pub telemetry_server: Option<StringParam>,
     /// Base directory that file-backed `StringParam`/`SerializedParam` values
     /// are resolved against. Populated once from the `PARAMS_BASE_PATH`
     /// environment variable in [`Settings::new`] rather than from the config

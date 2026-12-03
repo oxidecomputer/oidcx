@@ -224,6 +224,12 @@ url = "https://token.actions.githubusercontent.com/.well-known/openid-configurat
 [oxide]
 silos = { path = "/params/oxide-silos.json" }
 
+# Token requests that fail with a transient error (a network failure, a 408,
+# 429, or 5xx response) are retried with exponential backoff. These are the
+# defaults. retry_attempts is the total number of attempts that will be made.
+# retry_attempts = 3
+# retry_initial_delay_ms = 250
+
 # The manifest is a JSON object mapping each silo url to the credential used to
 # mint tokens for it. Each credential is a v-api StringParam: either an inline
 # secret or a { "path": "..." } reference to a secret file on the volume. For

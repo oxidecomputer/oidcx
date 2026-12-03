@@ -52,6 +52,10 @@ pub struct SettingsOxide {
     pub max_duration: u32,
     #[serde(default = "default_allow_tokens_without_expiry")]
     pub allow_tokens_without_expiry: bool,
+    #[serde(default = "default_retry_attempts")]
+    pub retry_attempts: u32,
+    #[serde(default = "default_retry_initial_delay_ms")]
+    pub retry_initial_delay_ms: u64,
     /// The silos this environment can issue tokens for.
     ///
     /// The manifest is a JSON object mapping each silo url to the credential
@@ -83,4 +87,12 @@ fn default_max_duration() -> u32 {
 
 fn default_allow_tokens_without_expiry() -> bool {
     false
+}
+
+fn default_retry_attempts() -> u32 {
+    3
+}
+
+fn default_retry_initial_delay_ms() -> u64 {
+    250
 }

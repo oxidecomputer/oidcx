@@ -7,6 +7,8 @@ use schemars::JsonSchema;
 use secrecy::ExposeSecret;
 use serde::Deserialize;
 use std::collections::HashMap;
+use std::future::Future;
+use std::time::Duration;
 use tap::TapFallible;
 use thiserror::Error;
 use tracing::instrument;
@@ -20,6 +22,9 @@ use crate::{
 };
 
 static CLIENT_ID: &str = "730ae5f1-a728-4a5d-9a06-cf09b653cca6";
+
+/// The longest that a single retry will wait.
+const MAX_RETRY_DELAY: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Error)]
 pub enum OxideError {
@@ -61,6 +66,57 @@ impl OxideError {
             | OxideError::NotConfigured
             | OxideError::NoExpirationDisallowed
             | OxideError::TooLongExpiration(..) => true,
+        }
+    }
+
+    fn is_transient(&self) -> bool {
+        match self {
+            OxideError::ByteStream(ByteStreamError::FailedToRead) => true,
+            OxideError::Oxide(err) => is_transient_response(err),
+            OxideError::OxideByteError(err) => is_transient_response(err),
+            _ => false,
+        }
+    }
+}
+
+fn is_transient_response<E>(err: &oxide::Error<E>) -> bool {
+    match err {
+        oxide::Error::CommunicationError(..) | oxide::Error::ResponseBodyError(..) => true,
+        _ => err.status().is_some_and(is_transient_status),
+    }
+}
+
+/// Server errors, request timeouts and rate limits are treated as transient.
+fn is_transient_status(status: reqwest::StatusCode) -> bool {
+    status.is_server_error()
+        || status == reqwest::StatusCode::REQUEST_TIMEOUT
+        || status == reqwest::StatusCode::TOO_MANY_REQUESTS
+}
+
+#[derive(Debug, Clone, Copy)]
+struct RetryPolicy {
+    attempts: u32,
+    initial_delay: Duration,
+}
+
+impl RetryPolicy {
+    async fn run<T, F, Fut>(&self, mut operation: F) -> Result<T, OxideError>
+    where
+        F: FnMut() -> Fut,
+        Fut: Future<Output = Result<T, OxideError>>,
+    {
+        let mut attempt = 1;
+        let mut delay = self.initial_delay.min(MAX_RETRY_DELAY);
+        loop {
+            match operation().await {
+                Err(err) if err.is_transient() && attempt < self.attempts => {
+                    tracing::warn!(?err, attempt, ?delay, "Retrying transient Oxide failure");
+                    tokio::time::sleep(delay).await;
+                    delay = (delay * 2).min(MAX_RETRY_DELAY);
+                    attempt += 1;
+                }
+                result => break result,
+            }
         }
     }
 }
@@ -117,6 +173,10 @@ impl OxideTokens {
                 clients,
                 allow_tokens_without_expiry: oxide.allow_tokens_without_expiry,
                 max_duration: oxide.max_duration,
+                retry: RetryPolicy {
+                    attempts: oxide.retry_attempts,
+                    initial_delay: Duration::from_millis(oxide.retry_initial_delay_ms),
+                },
             }),
         })
     }
@@ -141,71 +201,78 @@ impl OxideTokens {
                 OxideError::SiloNotConfigured(request.silo.to_string())
             })?;
 
-        let device_response = match client
-            .device_auth_request()
-            .body_map(|body| {
-                body.client_id(CLIENT_ID)
-                    .ttl_seconds(if request.duration == 0 {
-                        None
-                    } else {
-                        Some(request.duration.try_into().unwrap())
-                    })
-            })
-            .send()
-            .await
-        {
-            Ok(data) => {
-                parse_bytestream::<DeviceAuthorizationResponse>(data.into_inner().into_inner())
-                    .await?
+        // A failure part way through the device flow leaves the pending
+        // request in an unknown state, so each retry starts the flow again.
+        match state.retry.run(|| issue_token(client, request)).await {
+            // This is the final error after retrying. If it is non-transient
+            // then we want to be returning a proper OAuth error. For transients
+            // errors we just pass through the final transient.
+            Err(OxideError::OxideByteError(oxide::Error::ErrorResponse(stream)))
+                if !is_transient_status(stream.status()) =>
+            {
+                Err(
+                    parse_bytestream::<DeviceAccessTokenError>(stream.into_inner_stream())
+                        .await?
+                        .into(),
+                )
             }
-            Err(err) => {
-                tracing::error!(?err, "Failed to issue device auth request");
-
-                // Attempt to parse the error response
-                match err {
-                    oxide::Error::ErrorResponse(stream) => {
-                        let error_data =
-                            parse_bytestream::<DeviceAccessTokenError>(stream.into_inner_stream())
-                                .await?;
-                        return Err(error_data.into());
-                    }
-                    _ => return Err(err.into()),
-                }
-            }
-        };
-
-        // Once we have the user code, submit it to the API to confirm the request
-        client
-            .device_auth_confirm()
-            .body_map(|body| body.user_code(device_response.user_code))
-            .send()
-            .await
-            .tap_err(|err| {
-                tracing::error!(?err, "Failed to confirm device auth request");
-            })?;
-
-        // Given that we are performing these requests serially, the token should be
-        // ready by the time we make this call
-        let data = client
-            .device_access_token()
-            .body_map(|body| {
-                body.client_id(CLIENT_ID)
-                    .device_code(device_response.device_code)
-                    .grant_type("urn:ietf:params:oauth:grant-type:device_code")
-            })
-            .send()
-            .await
-            .tap_err(|err| {
-                tracing::error!(?err, "Failed to retrieve device access token");
-            })?
-            .into_inner()
-            .into_inner();
-        let access_token_response = parse_bytestream::<DeviceAccessTokenGrant>(data).await?;
-
-        Ok(Token {
-            access_token: access_token_response.access_token,
-        })
+            result => result,
+        }
     }
+}
+
+/// Run a device authorization flow against a silo.
+async fn issue_token(client: &Client, request: &OxideTokenRequest) -> Result<Token, OxideError> {
+    let data = client
+        .device_auth_request()
+        .body_map(|body| {
+            body.client_id(CLIENT_ID)
+                .ttl_seconds(if request.duration == 0 {
+                    None
+                } else {
+                    Some(request.duration.try_into().unwrap())
+                })
+        })
+        .send()
+        .await
+        .tap_err(|err| {
+            tracing::error!(?err, "Failed to issue device auth request");
+        })?
+        .into_inner()
+        .into_inner();
+    let device_response = parse_bytestream::<DeviceAuthorizationResponse>(data).await?;
+
+    // Once we have the user code, submit it to the API to confirm the request
+    client
+        .device_auth_confirm()
+        .body_map(|body| body.user_code(device_response.user_code))
+        .send()
+        .await
+        .tap_err(|err| {
+            tracing::error!(?err, "Failed to confirm device auth request");
+        })?;
+
+    // Given that we are performing these requests serially, the token should be
+    // ready by the time we make this call
+    let data = client
+        .device_access_token()
+        .body_map(|body| {
+            body.client_id(CLIENT_ID)
+                .device_code(device_response.device_code)
+                .grant_type("urn:ietf:params:oauth:grant-type:device_code")
+        })
+        .send()
+        .await
+        .tap_err(|err| {
+            tracing::error!(?err, "Failed to retrieve device access token");
+        })?
+        .into_inner()
+        .into_inner();
+    let access_token_response = parse_bytestream::<DeviceAccessTokenGrant>(data).await?;
+
+    Ok(Token {
+        access_token: access_token_response.access_token,
+    })
 }
 
 #[derive(Debug)]
@@ -213,6 +280,7 @@ struct State {
     clients: HashMap<String, Client>,
     allow_tokens_without_expiry: bool,
     max_duration: u32,
+    retry: RetryPolicy,
 }
 
 /// Validate the requested token lifetime against the instance's policy.
@@ -284,6 +352,65 @@ mod tests {
             matches!(err, OxideError::TooLongExpiration(m) if m == MAX),
             "got: {err:?}"
         );
+    }
+
+    fn policy(attempts: u32) -> RetryPolicy {
+        RetryPolicy {
+            attempts,
+            initial_delay: Duration::ZERO,
+        }
+    }
+
+    /// Runs a policy against an operation that fails with the given error for
+    /// the first `failures` calls. It returns the result and the call count.
+    async fn run_failing(
+        policy: RetryPolicy,
+        failures: u32,
+        error: fn() -> OxideError,
+    ) -> (Result<u32, OxideError>, u32) {
+        let mut calls = 0;
+        let result = policy
+            .run(|| {
+                calls += 1;
+                let outcome = if calls <= failures {
+                    Err(error())
+                } else {
+                    Ok(calls)
+                };
+                async move { outcome }
+            })
+            .await;
+        (result, calls)
+    }
+
+    fn transient() -> OxideError {
+        OxideError::ByteStream(ByteStreamError::FailedToRead)
+    }
+
+    #[tokio::test]
+    async fn retries_transient_failures_until_success() {
+        let (result, calls) = run_failing(policy(3), 2, transient).await;
+        assert_eq!(result.unwrap(), 3);
+        assert_eq!(calls, 3);
+    }
+
+    #[tokio::test]
+    async fn stops_after_the_configured_attempts() {
+        let (result, calls) = run_failing(policy(3), 10, transient).await;
+        assert!(result.unwrap_err().is_transient());
+        assert_eq!(calls, 3);
+    }
+
+    #[tokio::test]
+    async fn does_not_retry_permanent_failures() {
+        let (result, calls) = run_failing(policy(3), 10, || OxideError::NotConfigured).await;
+        assert!(matches!(result, Err(OxideError::NotConfigured)));
+        assert_eq!(calls, 1);
+    }
+
+    #[test]
+    fn parse_failures_are_not_transient() {
+        assert!(!OxideError::ByteStream(ByteStreamError::FailedToParse).is_transient());
     }
 
     #[test]

@@ -206,6 +206,10 @@ port = 8080
 # to stdout.
 log_directory = "path/to/logs"
 
+# OpenTelemetry collector to export traces and logs to over OTLP/HTTP. Optional,
+# if missing nothing is exported.
+telemetry_server = "http://localhost:4318"
+
 # The [[providers]] block defines one OIDC identity provider authorized to issue
 # JWTs accepted by oidcx. Multiple blocks can be provided to support
 # more than one IdP. The URL needs to point to the provider's OpenID config URL.
